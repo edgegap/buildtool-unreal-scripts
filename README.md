@@ -1,5 +1,7 @@
 # Edgegap Unreal Engine Build Utilities
 
+![Unreal Engine Server Build Scripts](docs/images/card.jpg)
+
 ## Motivation
 
 Building Linux Servers with Unreal Engine no longer requires building Unreal Engine from source!
@@ -8,6 +10,64 @@ Building Linux Servers with Unreal Engine no longer requires building Unreal Eng
 - less bugs: same build environment regardless of your dev machine.
 
 [Refer to our Unreal Engine Getting Started guide for details.](https://docs.edgegap.com/unreal-engine/more-build-methods#scripts-configure-game-builds)
+
+## Set up with the API
+
+`BuildUploadServer.ps1` / `BuildUploadServer.sh` build your Linux server, push it to your Edgegap registry and create the app version through the Edgegap API, so the whole loop runs from your terminal or CI.
+
+1. Create an API token in the dashboard (User Settings > Tokens) and set it in your shell:
+   ```powershell
+   $env:EDGEGAP_API_TOKEN = "token <your API token>"     # PowerShell
+   ```
+   ```bash
+   export EDGEGAP_API_TOKEN="token <your API token>"     # bash / WSL
+   ```
+2. Edit the values at the top of the script (GitHub access for the Unreal images, project, target, and the optional `app_name`, `server_port`, `server_cpu`, `server_memory`).
+3. Run the script. It:
+   - builds the server image,
+   - gets short-lived registry credentials (`POST /v3/container-registry/short-lived-credentials`), logs in, pushes and deletes the credentials right away,
+   - creates the app (named after your project folder unless `app_name` is set) and a version named after the UTC time (`YYYYMMDD-HHMM`), with the game port `gameport` on 7777/UDP.
+
+Set `test_deploy` to true to deploy the new version once, wait until it is ready, print its address and stop it. Set `local_image` to push a server image you already built without building again.
+
+The upload step is also its own script, for images built another way (CI, another Dockerfile):
+
+```bash
+./scripts/edgegap-setup.sh --image mygame-server:local --app mygame --smoke-test     # needs curl and jq
+```
+```powershell
+./scripts/edgegap-setup.ps1 -Image mygame-server:local -App mygame -SmokeTest
+```
+
+Options: `--tag`, `--port`, `--cpu` (1024 = 1 vCPU), `--memory` (MB), `--deploy` (deploy and keep it running), `--smoke-test` (deploy, wait until ready, stop).
+
+### The same calls with curl
+
+```bash
+API=https://api.edgegap.com; AUTH="authorization: $EDGEGAP_API_TOKEN"
+# registry project (created on first use)
+curl -s -X POST "$API/v3/container-registry" -H "$AUTH"                      # -> {"project": "...", ...}
+# short-lived push credentials: log in, push, then delete them
+curl -s -X POST "$API/v3/container-registry/short-lived-credentials" -H "$AUTH" \
+  -H 'content-type: application/json' -d '{"label":"mygame-push"}'           # -> {"id","username","secret",...}
+printf '%s' "$SECRET" | docker login registry.edgegap.com --username "$USERNAME" --password-stdin
+docker tag mygame-server:local registry.edgegap.com/$PROJECT/mygame:20261217-1200
+docker push registry.edgegap.com/$PROJECT/mygame:20261217-1200
+curl -s -X DELETE "$API/v3/container-registry/short-lived-credentials/$ID" -H "$AUTH"
+# app and version
+curl -s -X POST "$API/v1/app" -H "$AUTH" -H 'content-type: application/json' -d '{"name":"mygame","is_active":true}'
+curl -s -X POST "$API/v1/app/mygame/version" -H "$AUTH" -H 'content-type: application/json' -d '{
+  "name":"20261217-1200","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap",
+  "docker_image":"'"$PROJECT"'/mygame","docker_tag":"20261217-1200","req_cpu":1024,"req_memory":1024,"req_video":0,
+  "max_duration":60,"ports":[{"port":7777,"protocol":"UDP","to_check":true,"tls_upgrade":false,"name":"gameport"}]}'
+# test deployment near you, then stop it
+curl -s -X POST "$API/v1/deploy" -H "$AUTH" -H 'content-type: application/json' \
+  -d '{"app_name":"mygame","version_name":"20261217-1200","ip_list":["<your public IP>"]}'   # -> {"request_id": "..."}
+curl -s "$API/v1/status/$REQUEST_ID" -H "$AUTH"                              # wait for "Status.READY"
+curl -s -X DELETE "$API/v1/stop/$REQUEST_ID" -H "$AUTH"
+```
+
+You can also create the app version in the [dashboard](https://app.edgegap.com/application-management/applications) from the pushed image.
 
 ## Faster builds
 
